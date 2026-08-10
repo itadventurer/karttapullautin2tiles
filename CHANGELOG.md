@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning][].
   level is cut, since MapLibre overzooms above it.
 * `patches/0001-export-water-and-blocks-bitmaps.patch` adds the per-tile export of water and boulders
   to karttapullautin, which upstream does not have.
+* New commands `k2t pack-pmtiles`, `k2t coverage` and `k2t style`. The archive carries its coverage as
+  a polygon in the metadata, not just as a bounding box, and the style is written for MapLibre GL JS
+  and for Mapbox GL JS 3.21+, which differ only in how the source is declared.
 
 
 ## v0.2.0

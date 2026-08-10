@@ -145,6 +145,88 @@ is cut; MapLibre overzooms above it.
 ╰─────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
+### `k2t coverage`
+
+```console
+Usage: k2t coverage --proj STR [OPTIONS] DIR
+
+Write the dissolved footprint of a karttapullautin output directory to stdout as GeoJSON.      
+
+The union of the rendered tiles rather than their bounding box, so that an archive can say     
+precisely where it stops and where a neighbouring one takes over.
+
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  DIR --dir   Input directory (karttapullautin output dir) [required]                      │
+│ *  --proj      EPSG string of the projection used [required]                                │
+│    --pattern   Search pattern for the pgw files [default: *depr*.pgw]                       │
+│    --simplify  Simplification tolerance in the projection's units, applied before           │
+│                reprojecting [default: 10.0]                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### `k2t pack-pmtiles`
+
+```console
+Usage: k2t pack-pmtiles --name STR [OPTIONS] TILE-DIR ARCHIVE
+
+Pack a z/x/y tile directory into a single PMTiles archive.                                     
+
+PMTiles is served as one file over HTTP range requests and is read natively by MapLibre GL JS  
+(via the pmtiles protocol plugin), by Mapbox GL JS v3.21 and newer, and by OpenLayers.         
+
+The archive carries its coverage twice: as the bounding box in the PMTiles header, which is    
+what a client sees before reading anything, and as a polygon under coverage in the metadata,   
+which is what tells one region's archive from the next one's.
+
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  TILE-DIR --tile-dir  Directory of tiles in z/x/y layout, as written by make-vector-tiles │
+│                         or make-tiles [required]                                            │
+│ *  ARCHIVE --archive    Path of the .pmtiles file to write [required]                       │
+│ *  --name               Name of the archive, written into the metadata [required]           │
+│    --attribution        Attribution string, written into the metadata [default: ""]         │
+│    --coverage-geojson   GeoJSON of the covered area, as written by k2t coverage. Without it │
+│                         the bounds are the union of the tiles, which overstates the         │
+│                         coverage at the edges.                                              │
+│    --format             Format of the tiles in tile_dir [choices: mvt, webp, png] [default: │
+│                         mvt]                                                                │
+│    --style-url          If given, write a style.json next to the archive that points at     │
+│                         this URL. MapLibre needs it prefixed with pmtiles://, Mapbox GL JS  │
+│                         takes the plain https URL.                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### `k2t style`
+
+```console
+Usage: k2t style [OPTIONS] ARCHIVE-URL
+
+Write the style for a tile archive to stdout.                                                  
+
+The style is the same for every renderer except for how the source is declared, which is what  
+--flavour picks: MapLibre GL JS dispatches a PMTiles archive on the pmtiles:// scheme its      
+protocol plugin registers, Mapbox GL JS 3.21 and newer take the plain URL, and xyz is for an   
+archive unpacked behind a z/x/y endpoint, which both read the same way.                        
+
+pack-pmtiles --style-url writes the first two next to the archive, so this command is for      
+regenerating a style without repacking.
+
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  ARCHIVE-URL --archive-url  URL of the .pmtiles archive, or the z/x/y template for        │
+│                               --flavour xyz [required]                                      │
+│    --flavour                  Renderer the source declaration is written for [choices:      │
+│                               maplibre, mapbox, xyz] [default: maplibre]                    │
+│    --name                     Name of the source and of the style [default: mapant]         │
+│    --zoom                     Zoom level the tiles were cut at [default: 15]                │
+│    --bounds --empty-bounds    Coverage as west south east north, used for the layer's width │
+│                               scaling and the xyz source [default: (-180.0, -85.0, 180.0,   │
+│                               85.0)]                                                        │
+│    --greenshades              Number of green shades in the karttapullautin configuration,  │
+│                               for the style's colour ramp [default: 11]                     │
+│    --greentone                lightgreentone from the karttapullautin configuration         │
+│                               [default: 200]                                                │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
 ## Output format
 
 Tiles are written as **lossless WebP** (`{z}/{x}/{y}.webp`) by default, which is about 25%
@@ -212,6 +294,46 @@ At zoom 18, three levels of overzoom above the cut:
 Water and boulders, from a tile rendered with `waterelevation` and `detectbuildings=1`:
 
 ![Water and boulders](img/vergleich-wasser.png)
+
+The same archive and the same style in three renderers. MapLibre GL JS, with the coverage polygon
+from the archive's metadata drawn as a red outline:
+
+![MapLibre and the coverage outline](img/pmtiles-abdeckung.png)
+
+Mapbox GL JS 3.26, which is what OMaps renders with, on the unchanged `style.json`:
+
+![Mapbox GL JS](img/mapbox-vektor.png)
+
+OpenLayers, in the mapant Bayern web app:
+
+![The web app](img/webui-vektor.png)
+
+### One archive, one style
+
+`pack-pmtiles` packs the tile directory into a single PMTiles archive, served over HTTP range
+requests with no tile server:
+
+```bash
+k2t coverage --proj EPSG:25832 karttapullautin/out > coverage.geojson
+k2t pack-pmtiles karttapullautin/vtiles mapant.pmtiles --name mapant \
+    --coverage-geojson coverage.geojson --style-url https://example.org/mapant.pmtiles
+```
+
+The archive carries its coverage twice: as the bounding box in the PMTiles header, which is what a
+client sees before reading a tile, and as a polygon under `coverage` in the metadata -- the union of
+the rendered tiles rather than their box, so one region's archive says precisely where it stops and
+where a neighbouring one takes over.
+
+The style is the same document for every renderer; only the source declaration differs, which is what
+`--style-url` writes out twice and what `k2t style --flavour` regenerates:
+
+| renderer | source | file |
+| --- | --- | --- |
+| MapLibre GL JS + `pmtiles` protocol plugin | `pmtiles://https://…/mapant.pmtiles` | `style.maplibre.json` |
+| Mapbox GL JS 3.21 and newer | `https://…/mapant.pmtiles` | `style.json` |
+| OpenLayers, or an archive unpacked behind a tile endpoint | `{z}/{x}/{y}.mvt` | `k2t style --flavour xyz` |
+
+The archive's metadata carries `vector_layers`, which all three need to accept the source.
 
 ### Water and boulders
 

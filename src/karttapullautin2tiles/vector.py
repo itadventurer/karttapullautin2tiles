@@ -16,6 +16,7 @@ and the rest has no per-tile export at all.
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import struct
@@ -29,9 +30,12 @@ import numpy as np
 import rasterio.features
 import rasterio.transform
 from PIL import Image
+from pmtiles.tile import Compression, TileType, zxy_to_tileid
+from pmtiles.writer import Writer
 from pyproj import Transformer
-from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry import LineString, Point, Polygon, box, mapping
 from shapely.ops import transform as shapely_transform
+from shapely.ops import unary_union
 
 WEB_MERCATOR = "EPSG:3857"
 
@@ -496,8 +500,40 @@ def _width_expression(zoom: int, latitude: float) -> list:
     ]
 
 
+#: How a source has to be declared per renderer. The style is otherwise identical for both.
+FLAVOURS = ("maplibre", "mapbox", "xyz")
+
+
+def source_declaration(
+    url: str,
+    *,
+    flavour: str,
+    zoom: int,
+    bounds: tuple[float, float, float, float],
+) -> dict:
+    """
+    The style's source entry for one renderer.
+
+    MapLibre GL JS dispatches a PMTiles archive on the ``pmtiles://`` scheme its protocol plugin is
+    registered under; Mapbox GL JS 3.21 and newer take the plain URL and go by the file extension.
+    ``xyz`` is for an archive unpacked behind a ``z/x/y`` endpoint, which both read the same way.
+    """
+    if flavour not in FLAVOURS:
+        raise ValueError(f"unknown flavour {flavour!r}, expected one of {', '.join(FLAVOURS)}")
+
+    if flavour == "xyz":
+        return {
+            "type": "vector",
+            "tiles": [url],
+            "minzoom": zoom,
+            "maxzoom": zoom,
+            "bounds": list(bounds),
+        }
+    return {"type": "vector", "url": f"pmtiles://{url}" if flavour == "maplibre" else url}
+
+
 def build_style(
-    url_template: str,
+    source: dict,
     *,
     zoom: int,
     bounds: tuple[float, float, float, float],
@@ -506,9 +542,11 @@ def build_style(
     name: str = "mapant",
 ) -> dict:
     """
-    A MapLibre style reproducing the raster map's appearance from those tiles.
+    A style reproducing the raster map's appearance from those tiles.
 
-    The layer order is :data:`LAYERS`. Widths come from the features, colours from the style.
+    Everything but ``source`` is renderer-independent: layer order is :data:`LAYERS`, widths come
+    from the features and colours from the style, and both MapLibre GL JS and Mapbox GL JS read the
+    expressions used here.
     """
     latitude = (bounds[1] + bounds[3]) / 2
     width = _width_expression(zoom, latitude)
@@ -586,15 +624,7 @@ def build_style(
     return {
         "version": 8,
         "name": name,
-        "sources": {
-            name: {
-                "type": "vector",
-                "tiles": [url_template],
-                "minzoom": zoom,
-                "maxzoom": zoom,
-                "bounds": list(bounds),
-            }
-        },
+        "sources": {name: source},
         "layers": layers,
     }
 
@@ -630,3 +660,122 @@ def write_style_and_viewer(out_dir: Path, style: dict, center: tuple[float, floa
     """Write ``style.json`` next to the tiles, plus a viewer that loads it."""
     (out_dir / "style.json").write_text(json.dumps(style, indent=2))
     (out_dir / "viewer.html").write_text(VIEWER.format(title=title, lon=center[0], lat=center[1], zoom=zoom + 1))
+
+
+#: Attributes each layer carries, for the archive's ``vector_layers``.
+LAYER_FIELDS = {"area": {"c": "Number"}, "line": {"w": "Number", "h": "Number"}, "point": {"w": "Number"}}
+
+
+def coverage(in_dir: Path, proj: str, pattern: str = "*depr*.pgw", simplify: float = 10.0):
+    """
+    The dissolved footprint of a karttapullautin output directory, in WGS84.
+
+    The union of the rendered tiles rather than their bounding box, so an archive of Bavaria and one
+    of Saxony can say precisely where each of them stops.
+    """
+    to_wgs84 = Transformer.from_crs(proj, "EPSG:4326", always_xy=True).transform
+    footprints = []
+    for pgw in sorted(in_dir.glob(pattern)):
+        png = pgw.with_suffix(".png")
+        if not png.exists():
+            continue
+        transform = read_worldfile(pgw)
+        with Image.open(png) as image:
+            width, height = image.size
+        corners = [transform * corner for corner in ((0, 0), (width, 0), (width, height), (0, height))]
+        footprints.append(Polygon(corners))
+
+    if not footprints:
+        return Polygon()
+
+    dissolved = unary_union(footprints)
+    if simplify:
+        dissolved = dissolved.simplify(simplify, preserve_topology=True)
+    return shapely_transform(to_wgs84, dissolved)
+
+
+def pack_pmtiles(
+    tile_dir: Path,
+    archive: Path,
+    *,
+    name: str,
+    attribution: str = "",
+    outline=None,
+    tile_format: str = "mvt",
+) -> dict:
+    """
+    Pack a ``z/x/y`` tile directory into a PMTiles archive.
+
+    Writes the coverage into the header's bounds and, as a polygon rather than a box, into the
+    metadata under ``coverage``. Returns the metadata.
+    """
+    suffix = "." + tile_format
+    tiles = sorted(tile_dir.glob(f"*/*/*{suffix}"), key=lambda path: tuple(int(part) for part in _zxy(path)))
+    if not tiles:
+        raise ValueError(f"no *{suffix} tiles under {tile_dir}")
+
+    zooms = {int(_zxy(path)[0]) for path in tiles}
+    box_ = outline.bounds if outline is not None and not outline.is_empty else _tile_bounds(tiles)
+    west, south, east, north = box_
+    center_zoom = min(zooms)
+
+    metadata = {
+        "name": name,
+        "attribution": attribution,
+        "bounds": [west, south, east, north],
+        "center": [(west + east) / 2, (south + north) / 2, center_zoom],
+        "minzoom": min(zooms),
+        "maxzoom": max(zooms),
+    }
+    if tile_format == "mvt":
+        metadata["vector_layers"] = [
+            {
+                "id": layer.name,
+                "fields": LAYER_FIELDS[layer.kind],
+                "minzoom": min(zooms),
+                "maxzoom": max(zooms),
+            }
+            for layer in LAYERS
+        ]
+    if outline is not None and not outline.is_empty:
+        metadata["coverage"] = mapping(outline)
+
+    header = {
+        "version": 3,
+        "tile_type": TileType.MVT if tile_format == "mvt" else TileType[tile_format.upper()],
+        "tile_compression": Compression.GZIP if tile_format == "mvt" else Compression.NONE,
+        "min_lon_e7": int(west * 1e7),
+        "min_lat_e7": int(south * 1e7),
+        "max_lon_e7": int(east * 1e7),
+        "max_lat_e7": int(north * 1e7),
+        "center_zoom": center_zoom,
+        "center_lon_e7": int((west + east) / 2 * 1e7),
+        "center_lat_e7": int((south + north) / 2 * 1e7),
+    }
+
+    with archive.open("wb") as handle:
+        writer = Writer(handle)
+        for path in tiles:
+            z, x, y = (int(part) for part in _zxy(path))
+            payload = path.read_bytes()
+            if tile_format == "mvt":
+                payload = gzip.compress(payload)
+            writer.write_tile(zxy_to_tileid(z, x, y), payload)
+        writer.finalize(header, metadata)
+
+    return metadata
+
+
+def _zxy(path: Path) -> tuple[str, str, str]:
+    return path.parent.parent.name, path.parent.name, path.stem
+
+
+def _tile_bounds(tiles: list[Path]) -> tuple[float, float, float, float]:
+    west = south = math.inf
+    east = north = -math.inf
+    for path in tiles:
+        z, x, y = (int(part) for part in _zxy(path))
+        bounds = mercantile.bounds(mercantile.Tile(x, y, z))
+        west, south = min(west, bounds.west), min(south, bounds.south)
+        east, north = max(east, bounds.east), max(north, bounds.north)
+    return west, south, east, north

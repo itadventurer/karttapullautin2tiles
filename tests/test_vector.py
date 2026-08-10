@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 from mercantile import Tile
 from PIL import Image
+from pmtiles.reader import MmapSource, Reader
+from pmtiles.tile import TileType
 from shapely.geometry import LineString
 
 from karttapullautin2tiles import vector
@@ -148,8 +150,12 @@ def test_make_vector_tiles_writes_only_covered_tiles(karttapullautin_dir, tmp_pa
     assert not (out_dir / "15" / "1").exists()
 
 
+BOUNDS = (10.2, 47.5, 10.3, 47.6)
+
+
 def test_build_style_keeps_layer_order():
-    style = vector.build_style("http://example.org/{z}/{x}/{y}.mvt", zoom=15, bounds=(10.2, 47.5, 10.3, 47.6))
+    source = vector.source_declaration("http://example.org/{z}/{x}/{y}.mvt", flavour="xyz", zoom=15, bounds=BOUNDS)
+    style = vector.build_style(source, zoom=15, bounds=BOUNDS)
     ids = [layer["id"] for layer in style["layers"]]
     assert ids[0] == "paper"
     # draw_curves runs before the point symbols, water and cliffs.
@@ -197,3 +203,56 @@ def test_read_dxf_bin_rejects_a_future_version(tmp_path):
 
     with pytest.raises(ValueError, match="unsupported dxf.bin version"):
         list(vector.read_dxf_bin(path))
+
+
+@pytest.mark.parametrize(
+    ("flavour", "expected"),
+    [
+        ("maplibre", {"type": "vector", "url": "pmtiles://https://example.org/a.pmtiles"}),
+        ("mapbox", {"type": "vector", "url": "https://example.org/a.pmtiles"}),
+    ],
+)
+def test_source_declaration_differs_only_in_the_scheme(flavour, expected):
+    assert (
+        vector.source_declaration("https://example.org/a.pmtiles", flavour=flavour, zoom=15, bounds=BOUNDS) == expected
+    )
+
+
+def test_source_declaration_xyz_carries_the_zoom_range():
+    source = vector.source_declaration("https://example.org/{z}/{x}/{y}.mvt", flavour="xyz", zoom=15, bounds=BOUNDS)
+    assert source["tiles"] == ["https://example.org/{z}/{x}/{y}.mvt"]
+    assert source["minzoom"] == source["maxzoom"] == 15
+    assert source["bounds"] == list(BOUNDS)
+
+
+def test_source_declaration_rejects_an_unknown_flavour():
+    with pytest.raises(ValueError, match="unknown flavour"):
+        vector.source_declaration("x", flavour="leaflet", zoom=15, bounds=BOUNDS)
+
+
+def test_coverage_is_the_dissolved_footprint(karttapullautin_dir):
+    outline = vector.coverage(karttapullautin_dir, proj="EPSG:25832")
+    west, south, east, north = outline.bounds
+    assert 10.23 < west < 10.25
+    assert 47.56 < south < 47.58
+    assert outline.geom_type == "Polygon"
+
+
+def test_pack_pmtiles_writes_bounds_and_vector_layers(karttapullautin_dir, tmp_path):
+    tile_dir = tmp_path / "vtiles"
+    tile_dir.mkdir()
+    vector.make_vector_tiles(karttapullautin_dir, tile_dir, [Tile(x=17315, y=11448, z=15)], proj="EPSG:25832")
+
+    outline = vector.coverage(karttapullautin_dir, proj="EPSG:25832")
+    archive = tmp_path / "test.pmtiles"
+    metadata = vector.pack_pmtiles(tile_dir, archive, name="test", outline=outline)
+
+    assert archive.stat().st_size > 0
+    assert metadata["bounds"] == pytest.approx(outline.bounds)
+    assert metadata["coverage"]["type"] == "Polygon"
+    assert [layer["id"] for layer in metadata["vector_layers"]] == [layer.name for layer in vector.LAYERS]
+
+    with archive.open("rb") as handle:
+        reader = Reader(MmapSource(handle))
+        assert reader.header()["tile_type"] == TileType.MVT
+        assert reader.get(15, 17315, 11448) is not None
