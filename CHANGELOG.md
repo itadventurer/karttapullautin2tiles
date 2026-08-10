@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning][].
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
 
+## Unreleased
+
+### Features
+* New command `k2t make-vector-tiles`: Mapbox Vector Tiles plus a MapLibre `style.json`, cut from
+  karttapullautin's intermediate output (`savetempfiles=1`, `output_dxf=1`, `vege_bitmode=1`) rather
+  than from the rendered PNGs. Contours, formlines, cliffs and dotknolls come from its DXF files;
+  vegetation and undergrowth are polygonised from its classified bitmaps. Only one zoom level is cut,
+  since MapLibre overzooms above it.
+
+
 ## v0.2.0
 
 ### Features

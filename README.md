@@ -109,6 +109,42 @@ memory issues, consider setting a higher zoom level.
 ╰─────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
+### `k2t make-vector-tiles`
+
+```console
+Usage: k2t make-vector-tiles --proj STR [OPTIONS] IN-DIR OUT-DIR [ARGS]
+
+Create Mapbox Vector Tiles from karttapullautin's intermediate output, plus a MapLibre style.  
+
+Reads the DXF files and classified bitmaps karttapullautin writes with savetempfiles=1,        
+output_dxf=1 and vege_bitmode=1 -- not the rendered PNGs. Only the zoom level of the tile list 
+is cut; MapLibre overzooms above it.                                                           
+
+.. code-block:: bash                                                                           
+
+                                                                                               
+ k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out | k2t make-vector-tiles --proj 
+ EPSG:25832 karttapullautin/out karttapullautin/vtiles                                         
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  IN-DIR --in-dir        Input directory containing karttapullautin output files           │
+│                           [required]                                                        │
+│ *  OUT-DIR --out-dir      Output directory for tiles (z/x/y folder structure) [required]    │
+│    TILE-LIST --tile-list  File with tiles to process, as written by k2t list-tiles. Read    │
+│                           from stdin if omitted.                                            │
+│ *  --proj                 EPSG string of the projection used by the input files [required]  │
+│    --pattern              Search pattern for pgw files in the input directory [default:     │
+│                           *depr*.pgw]                                                       │
+│    --extent               Tile extent the geometry is quantized to [default: 8192]          │
+│    --tolerance            Simplification tolerance in tile units [default: 0.5]             │
+│    --greenshades          Number of green shades in the karttapullautin configuration, for  │
+│                           the style's colour ramp [default: 11]                             │
+│    --greentone            lightgreentone from the karttapullautin configuration [default:   │
+│                           200]                                                              │
+│    --include-viewer       If enabled, include a HTML file to preview the generated tiles    │
+│      --no-include-viewer  [default: True]                                                   │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
 ## Output format
 
 Tiles are written as **lossless WebP** (`{z}/{x}/{y}.webp`) by default, which is about 25%
@@ -120,6 +156,45 @@ default of 2 sits at the knee of that curve; raising it to 3 costs roughly 2.3x 
 time for another 3% off, and 6 is about 40x slower for 15%. Since `make-tiles` parallelizes
 well (see above), a higher setting is affordable if you are generating tiles once and serving
 them many times.
+
+
+## Vector tiles
+
+`k2t make-vector-tiles` produces Mapbox Vector Tiles and a MapLibre `style.json` instead of a raster
+pyramid. It does not vectorise the rendered PNGs -- it reads the intermediate output karttapullautin
+produced them from, so the geometry is the same geometry the raster map was drawn with:
+
+| map element | source |
+| --- | --- |
+| contours, index contours, depressions | `*_contours.dxf` |
+| formlines | `*_formlines.dxf` |
+| cliffs | `*_c2g.dxf`, `*_c3g.dxf` |
+| dotknolls, u-depressions | `*_dotknolls.dxf` |
+| vegetation, undergrowth | `*_vege_bit.png`, `*_undergrowth_bit.png`, polygonised per class |
+
+Those files need three settings in `pullauta.ini`:
+
+```ini
+savetempfiles=1
+output_dxf=1
+vege_bitmode=1
+```
+
+They are written into the same output directory as the PNGs, cropped to the same tile bbox and with
+the same kind of `.pgw` sidecar, so `list-tiles` is unchanged:
+
+```bash
+k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out \
+  | k2t make-vector-tiles --proj EPSG:25832 karttapullautin/out karttapullautin/vtiles
+```
+
+Only the zoom level of the tile list is cut; MapLibre overzooms above it, so pick the level at which
+the map's own detail is resolved rather than a range. Line widths travel in the tile as a per-feature
+attribute in ground metres and are scaled by the style, so they stay constant on the ground at every
+zoom, and colours can be changed without re-cutting.
+
+Water, black ground detail, boulders and the contour elevation labels are missing: karttapullautin
+has no per-tile export for those.
 
 
 ## Installation

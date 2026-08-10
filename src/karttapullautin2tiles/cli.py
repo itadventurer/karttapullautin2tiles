@@ -6,9 +6,11 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import cyclopts
+import mercantile
 from mercantile import Tile
 
 import karttapullautin2tiles as k2t
+from karttapullautin2tiles import vector
 
 app = cyclopts.App()
 
@@ -145,6 +147,99 @@ def make_tiles(
             tile_ext=k2t.TILE_FORMATS[tile_format].lstrip("."),
         )  # type: ignore
         (out_dir / "viewer.html").write_text(html)
+
+
+@app.command
+def make_vector_tiles(
+    in_dir: Path,
+    out_dir: Path,
+    tile_list: Path | None = None,
+    *,
+    proj: str,
+    pattern="*depr*.pgw",
+    extent: int = vector.DEFAULT_EXTENT,
+    tolerance: float = vector.DEFAULT_TOLERANCE,
+    greenshades: int = 11,
+    greentone: int = 200,
+    include_viewer: bool = True,
+):
+    """
+    Create Mapbox Vector Tiles from karttapullautin's intermediate output, plus a MapLibre style.
+
+    Reads the DXF files and classified bitmaps karttapullautin writes with `savetempfiles=1`,
+    `output_dxf=1` and `vege_bitmode=1` -- not the rendered PNGs. Only the zoom level of the tile
+    list is cut; MapLibre overzooms above it.
+
+    .. code-block:: bash
+
+        k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out | k2t make-vector-tiles --proj EPSG:25832 karttapullautin/out karttapullautin/vtiles
+
+    Parameters
+    ----------
+    in_dir
+        Input directory containing karttapullautin output files
+    out_dir
+        Output directory for tiles (z/x/y folder structure)
+    tile_list
+        File with tiles to process, as written by `k2t list-tiles`. Read from stdin if omitted.
+    proj
+        EPSG string of the projection used by the input files
+    pattern
+        Search pattern for pgw files in the input directory
+    extent
+        Tile extent the geometry is quantized to
+    tolerance
+        Simplification tolerance in tile units
+    greenshades
+        Number of green shades in the karttapullautin configuration, for the style's colour ramp
+    greentone
+        `lightgreentone` from the karttapullautin configuration
+    include_viewer
+        If enabled, include a HTML file to preview the generated tiles
+    """
+    if tile_list is None:
+        lines = sys.stdin.readlines()
+    else:
+        with tile_list.open("r") as f:
+            lines = f.readlines()
+
+    tiles = [Tile(**json.loads(tile_json)) for tile_json in lines]
+    if not len(tiles):
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = vector.make_vector_tiles(
+        in_dir,
+        out_dir,
+        tiles,
+        proj=proj,
+        pattern=pattern,
+        extent=extent,
+        tolerance=tolerance,
+    )
+    if not written:
+        return
+
+    zoom = tiles[0].z
+    west, south, east, north = mercantile.bounds(tiles[0])
+    for tile in tiles[1:]:
+        bounds = mercantile.bounds(tile)
+        west, south = min(west, bounds.west), min(south, bounds.south)
+        east, north = max(east, bounds.east), max(north, bounds.north)
+
+    style = vector.build_style(
+        "./{z}/{x}/{y}.mvt",
+        zoom=zoom,
+        bounds=(west, south, east, north),
+        greenshades=greenshades,
+        greentone=greentone,
+    )
+    if include_viewer:
+        vector.write_style_and_viewer(
+            out_dir, style, ((west + east) / 2, (south + north) / 2), zoom, "karttapullautin2tiles"
+        )
+    else:
+        (out_dir / "style.json").write_text(json.dumps(style, indent=2))
 
 
 if __name__ == "__main__":
