@@ -109,6 +109,124 @@ memory issues, consider setting a higher zoom level.
 ╰─────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
+### `k2t make-vector-tiles`
+
+```console
+Usage: k2t make-vector-tiles --proj STR [OPTIONS] IN-DIR OUT-DIR [ARGS]
+
+Create Mapbox Vector Tiles from karttapullautin's intermediate output, plus a MapLibre style.  
+
+Reads the DXF files and classified bitmaps karttapullautin writes with savetempfiles=1,        
+output_dxf=1 and vege_bitmode=1 -- not the rendered PNGs. Only the zoom level of the tile list 
+is cut; MapLibre overzooms above it.                                                           
+
+.. code-block:: bash                                                                           
+
+                                                                                               
+ k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out | k2t make-vector-tiles --proj 
+ EPSG:25832 karttapullautin/out karttapullautin/vtiles                                         
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  IN-DIR --in-dir        Input directory containing karttapullautin output files           │
+│                           [required]                                                        │
+│ *  OUT-DIR --out-dir      Output directory for tiles (z/x/y folder structure) [required]    │
+│    TILE-LIST --tile-list  File with tiles to process, as written by k2t list-tiles. Read    │
+│                           from stdin if omitted.                                            │
+│ *  --proj                 EPSG string of the projection used by the input files [required]  │
+│    --pattern              Search pattern for pgw files in the input directory [default:     │
+│                           *depr*.pgw]                                                       │
+│    --extent               Tile extent the geometry is quantized to [default: 8192]          │
+│    --tolerance            Simplification tolerance in tile units [default: 0.5]             │
+│    --greenshades          Number of green shades in the karttapullautin configuration, for  │
+│                           the style's colour ramp [default: 11]                             │
+│    --greentone            lightgreentone from the karttapullautin configuration [default:   │
+│                           200]                                                              │
+│    --include-viewer       If enabled, include a HTML file to preview the generated tiles    │
+│      --no-include-viewer  [default: True]                                                   │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### `k2t coverage`
+
+```console
+Usage: k2t coverage --proj STR [OPTIONS] DIR
+
+Write the dissolved footprint of a karttapullautin output directory to stdout as GeoJSON.      
+
+The union of the rendered tiles rather than their bounding box, so that an archive can say     
+precisely where it stops and where a neighbouring one takes over.
+
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  DIR --dir   Input directory (karttapullautin output dir) [required]                      │
+│ *  --proj      EPSG string of the projection used [required]                                │
+│    --pattern   Search pattern for the pgw files [default: *depr*.pgw]                       │
+│    --simplify  Simplification tolerance in the projection's units, applied before           │
+│                reprojecting [default: 10.0]                                                 │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### `k2t pack-pmtiles`
+
+```console
+Usage: k2t pack-pmtiles --name STR [OPTIONS] TILE-DIR ARCHIVE
+
+Pack a z/x/y tile directory into a single PMTiles archive.                                     
+
+PMTiles is served as one file over HTTP range requests and is read natively by MapLibre GL JS  
+(via the pmtiles protocol plugin), by Mapbox GL JS v3.21 and newer, and by OpenLayers.         
+
+The archive carries its coverage twice: as the bounding box in the PMTiles header, which is    
+what a client sees before reading anything, and as a polygon under coverage in the metadata,   
+which is what tells one region's archive from the next one's.
+
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  TILE-DIR --tile-dir  Directory of tiles in z/x/y layout, as written by make-vector-tiles │
+│                         or make-tiles [required]                                            │
+│ *  ARCHIVE --archive    Path of the .pmtiles file to write [required]                       │
+│ *  --name               Name of the archive, written into the metadata [required]           │
+│    --attribution        Attribution string, written into the metadata [default: ""]         │
+│    --coverage-geojson   GeoJSON of the covered area, as written by k2t coverage. Without it │
+│                         the bounds are the union of the tiles, which overstates the         │
+│                         coverage at the edges.                                              │
+│    --format             Format of the tiles in tile_dir [choices: mvt, webp, png] [default: │
+│                         mvt]                                                                │
+│    --style-url          If given, write a style.json next to the archive that points at     │
+│                         this URL. MapLibre needs it prefixed with pmtiles://, Mapbox GL JS  │
+│                         takes the plain https URL.                                          │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+### `k2t style`
+
+```console
+Usage: k2t style [OPTIONS] ARCHIVE-URL
+
+Write the style for a tile archive to stdout.                                                  
+
+The style is the same for every renderer except for how the source is declared, which is what  
+--flavour picks: MapLibre GL JS dispatches a PMTiles archive on the pmtiles:// scheme its      
+protocol plugin registers, Mapbox GL JS 3.21 and newer take the plain URL, and xyz is for an   
+archive unpacked behind a z/x/y endpoint, which both read the same way.                        
+
+pack-pmtiles --style-url writes the first two next to the archive, so this command is for      
+regenerating a style without repacking.
+
+╭─ Parameters ────────────────────────────────────────────────────────────────────────────────╮
+│ *  ARCHIVE-URL --archive-url  URL of the .pmtiles archive, or the z/x/y template for        │
+│                               --flavour xyz [required]                                      │
+│    --flavour                  Renderer the source declaration is written for [choices:      │
+│                               maplibre, mapbox, xyz] [default: maplibre]                    │
+│    --name                     Name of the source and of the style [default: mapant]         │
+│    --zoom                     Zoom level the tiles were cut at [default: 15]                │
+│    --bounds --empty-bounds    Coverage as west south east north, used for the layer's width │
+│                               scaling and the xyz source [default: (-180.0, -85.0, 180.0,   │
+│                               85.0)]                                                        │
+│    --greenshades              Number of green shades in the karttapullautin configuration,  │
+│                               for the style's colour ramp [default: 11]                     │
+│    --greentone                lightgreentone from the karttapullautin configuration         │
+│                               [default: 200]                                                │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
 ## Output format
 
 Tiles are written as **lossless WebP** (`{z}/{x}/{y}.webp`) by default, which is about 25%
@@ -121,6 +239,120 @@ time for another 3% off, and 6 is about 40x slower for 15%. Since `make-tiles` p
 well (see above), a higher setting is affordable if you are generating tiles once and serving
 them many times.
 
+
+## Vector tiles
+
+`k2t make-vector-tiles` produces Mapbox Vector Tiles and a MapLibre `style.json` instead of a raster
+pyramid. It does not vectorise the rendered PNGs -- it reads the intermediate output karttapullautin
+produced them from, so the geometry is the same geometry the raster map was drawn with:
+
+| map element | source |
+| --- | --- |
+| contours, index contours, depressions | `*_contours.dxf.bin` |
+| formlines | `*_formlines.dxf.bin` |
+| cliffs | `*_c2g.dxf.bin`, `*_c3g.dxf.bin` |
+| dotknolls, u-depressions | `*_dotknolls.dxf.bin` |
+| vegetation | `*_vege_bit.png`, polygonised per class |
+| water, black ground detail, boulders | `*_water_bit.png`, `*_blocks_bit.png` (needs the patch below) |
+
+The `.dxf.bin` files are read directly -- they are bincode, not DXF, and about six times smaller than
+the `.dxf` karttapullautin writes alongside them. The DXF text is used only when no `.dxf.bin` is
+there, so `output_dxf=1` is not needed.
+
+Two settings in `pullauta.ini` are:
+
+```ini
+savetempfiles=1
+vege_bitmode=1
+```
+
+The files are written into the same output directory as the PNGs, cropped to the same tile bbox and
+with the same kind of `.pgw` sidecar, so `list-tiles` is unchanged:
+
+```bash
+k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out \
+  | k2t make-vector-tiles --proj EPSG:25832 karttapullautin/out karttapullautin/vtiles
+```
+
+Only the zoom level of the tile list is cut; MapLibre overzooms above it, so pick the level at which
+the map's own detail is resolved rather than a range. Line widths travel in the tile as a per-feature
+attribute in ground metres and are scaled by the style, so they stay constant on the ground at every
+zoom, and colours can be changed without re-cutting.
+
+### How close it is
+
+Left the raster path, right the vector path, same view and same karttapullautin run.
+
+At zoom 16, the level the tiles were cut at:
+
+![Raster and vector at zoom 16](img/vergleich-z16.png)
+
+At zoom 18, three levels of overzoom above the cut:
+
+![Raster and vector at zoom 18](img/vergleich-z18.png)
+
+Water and boulders, from a tile rendered with `waterelevation` and `detectbuildings=1`:
+
+![Water and boulders](img/vergleich-wasser.png)
+
+The same archive and the same style in three renderers. MapLibre GL JS, with the coverage polygon
+from the archive's metadata drawn as a red outline:
+
+![MapLibre and the coverage outline](img/pmtiles-abdeckung.png)
+
+Mapbox GL JS 3.26, which is what OMaps renders with, on the unchanged `style.json`:
+
+![Mapbox GL JS](img/mapbox-vektor.png)
+
+OpenLayers, in the mapant Bayern web app:
+
+![The web app](img/webui-vektor.png)
+
+### One archive, one style
+
+`pack-pmtiles` packs the tile directory into a single PMTiles archive, served over HTTP range
+requests with no tile server:
+
+```bash
+k2t coverage --proj EPSG:25832 karttapullautin/out > coverage.geojson
+k2t pack-pmtiles karttapullautin/vtiles mapant.pmtiles --name mapant \
+    --coverage-geojson coverage.geojson --style-url https://example.org/mapant.pmtiles
+```
+
+The archive carries its coverage twice: as the bounding box in the PMTiles header, which is what a
+client sees before reading a tile, and as a polygon under `coverage` in the metadata -- the union of
+the rendered tiles rather than their box, so one region's archive says precisely where it stops and
+where a neighbouring one takes over.
+
+The style is the same document for every renderer; only the source declaration differs, which is what
+`--style-url` writes out twice and what `k2t style --flavour` regenerates:
+
+| renderer | source | file |
+| --- | --- | --- |
+| MapLibre GL JS + `pmtiles` protocol plugin | `pmtiles://https://…/mapant.pmtiles` | `style.maplibre.json` |
+| Mapbox GL JS 3.21 and newer | `https://…/mapant.pmtiles` | `style.json` |
+| OpenLayers, or an archive unpacked behind a tile endpoint | `{z}/{x}/{y}.mvt` | `k2t style --flavour xyz` |
+
+The archive's metadata carries `vector_layers`, which all three need to accept the source.
+
+### Water and boulders
+
+Upstream karttapullautin has no per-tile export for `blueblack.png` and `blocks.png`.
+`patches/0001-export-water-and-blocks-bitmaps.patch` adds one, in the shape of the `vege_bitmode`
+exports next to it: two classified bitmaps with their `.pgw`, cropped to the tile.
+
+```bash
+git -C karttapullautin apply /path/to/patches/0001-export-water-and-blocks-bitmaps.patch
+cargo build --release
+```
+
+Without the patch both layers are simply absent from the tiles.
+
+### Not covered
+
+Undergrowth, the low/high vegetation overlays and the contour elevation labels. `undergrowth_bit.png`
+marks density with 38 m circles rather than the stripes that get drawn, so it is not the geometry of
+the rendered map; the rest is composited straight into the bitmap with no intermediate to read.
 
 ## Installation
 

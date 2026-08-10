@@ -1,0 +1,106 @@
+diff --git a/src/process.rs b/src/process.rs
+index 65fa6e5..5123467 100644
+--- a/src/process.rs
++++ b/src/process.rs
+@@ -925,6 +925,38 @@ pub fn batch_process(
+                         format!("{batchoutfolder}/{laz}_undergrowth_bit.pgw"),
+                     )
+                     .expect("Could not copy file");
++
++                    // Wasser/schwarze Bodendetails und Bloecke im selben Raster wie vegetation_bit.
++                    write_class_bitmap(
++                        fs,
++                        &format!("temp{thread}/blueblack.png"),
++                        &format!("{batchoutfolder}/{laz}_water_bit.png"),
++                        ((maxx - minx) + 1.0) as u32,
++                        ((maxy - miny) + 1.0) as u32,
++                        -dx as i64,
++                        -dy as i64,
++                        classify_water,
++                    );
++                    write_class_bitmap(
++                        fs,
++                        &format!("temp{thread}/blocks.png"),
++                        &format!("{batchoutfolder}/{laz}_blocks_bit.png"),
++                        ((maxx - minx) + 1.0) as u32,
++                        ((maxy - miny) + 1.0) as u32,
++                        -dx as i64,
++                        -dy as i64,
++                        classify_blocks,
++                    );
++
++                    for name in ["water_bit", "blocks_bit"] {
++                        if fs.exists(Path::new(&format!("{batchoutfolder}/{laz}_{name}.png"))) {
++                            fs.copy(
++                                format!("{batchoutfolder}/{laz}_vege.pgw"),
++                                format!("{batchoutfolder}/{laz}_{name}.pgw"),
++                            )
++                            .expect("Could not copy file");
++                        }
++                    }
+                 }
+             }
+ 
+@@ -1002,3 +1034,62 @@ pub fn batch_process(
+         }
+     }
+ }
++
++/// Klasse eines Pixels in `blueblack.png`: 1 Wasser, 2 schwarzes Bodendetail.
++fn classify_water(pixel: &Rgba<u8>) -> u8 {
++    if pixel[3] == 0 {
++        0
++    } else if pixel[0] < 128 && pixel[1] < 128 && pixel[2] < 128 {
++        2
++    } else if pixel[0] < 128 && pixel[2] > 128 {
++        1
++    } else {
++        0
++    }
++}
++
++/// Klasse eines Pixels in `blocks.png`: 1 Bloecke.
++fn classify_blocks(pixel: &Rgba<u8>) -> u8 {
++    if pixel[0] < 128 && pixel[1] < 128 && pixel[2] < 128 {
++        1
++    } else {
++        0
++    }
++}
++
++/// Schreibt eines der Zwischenbilder als Klassenbild, auf die Kachel zugeschnitten.
++#[allow(clippy::too_many_arguments)]
++fn write_class_bitmap(
++    fs: &impl FileSystem,
++    source: &str,
++    target: &str,
++    width: u32,
++    height: u32,
++    dx: i64,
++    dy: i64,
++    classify: fn(&Rgba<u8>) -> u8,
++) {
++    if !fs.exists(Path::new(source)) {
++        return;
++    }
++
++    let mut reader =
++        image::ImageReader::new(fs.open(source).expect("Opening class bitmap failed"));
++    reader.set_format(image::ImageFormat::Png);
++    reader.no_limits();
++    let decoded = reader.decode().unwrap().to_rgba8();
++
++    let mut classes = GrayImage::new(decoded.width(), decoded.height());
++    for (pixel, out) in decoded.pixels().zip(classes.pixels_mut()) {
++        *out = Luma([classify(pixel)]);
++    }
++
++    let mut img = GrayImage::from_pixel(width, height, Luma([0]));
++    image::imageops::overlay(&mut img, &classes, dx, dy);
++
++    img.write_to(
++        &mut fs.create(target).expect("could not save output png"),
++        image::ImageFormat::Png,
++    )
++    .expect("could not save output png");
++}

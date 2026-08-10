@@ -6,9 +6,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import cyclopts
+import mercantile
+import shapely.geometry
 from mercantile import Tile
 
 import karttapullautin2tiles as k2t
+from karttapullautin2tiles import vector
 
 app = cyclopts.App()
 
@@ -145,6 +148,250 @@ def make_tiles(
             tile_ext=k2t.TILE_FORMATS[tile_format].lstrip("."),
         )  # type: ignore
         (out_dir / "viewer.html").write_text(html)
+
+
+@app.command
+def make_vector_tiles(
+    in_dir: Path,
+    out_dir: Path,
+    tile_list: Path | None = None,
+    *,
+    proj: str,
+    pattern="*depr*.pgw",
+    extent: int = vector.DEFAULT_EXTENT,
+    tolerance: float = vector.DEFAULT_TOLERANCE,
+    greenshades: int = 11,
+    greentone: int = 200,
+    include_viewer: bool = True,
+):
+    """
+    Create Mapbox Vector Tiles from karttapullautin's intermediate output, plus a MapLibre style.
+
+    Reads the DXF files and classified bitmaps karttapullautin writes with `savetempfiles=1`,
+    `output_dxf=1` and `vege_bitmode=1` -- not the rendered PNGs. Only the zoom level of the tile
+    list is cut; MapLibre overzooms above it.
+
+    .. code-block:: bash
+
+        k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out | k2t make-vector-tiles --proj EPSG:25832 karttapullautin/out karttapullautin/vtiles
+
+    Parameters
+    ----------
+    in_dir
+        Input directory containing karttapullautin output files
+    out_dir
+        Output directory for tiles (z/x/y folder structure)
+    tile_list
+        File with tiles to process, as written by `k2t list-tiles`. Read from stdin if omitted.
+    proj
+        EPSG string of the projection used by the input files
+    pattern
+        Search pattern for pgw files in the input directory
+    extent
+        Tile extent the geometry is quantized to
+    tolerance
+        Simplification tolerance in tile units
+    greenshades
+        Number of green shades in the karttapullautin configuration, for the style's colour ramp
+    greentone
+        `lightgreentone` from the karttapullautin configuration
+    include_viewer
+        If enabled, include a HTML file to preview the generated tiles
+    """
+    if tile_list is None:
+        lines = sys.stdin.readlines()
+    else:
+        with tile_list.open("r") as f:
+            lines = f.readlines()
+
+    tiles = [Tile(**json.loads(tile_json)) for tile_json in lines]
+    if not len(tiles):
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = vector.make_vector_tiles(
+        in_dir,
+        out_dir,
+        tiles,
+        proj=proj,
+        pattern=pattern,
+        extent=extent,
+        tolerance=tolerance,
+    )
+    if not written:
+        return
+
+    zoom = tiles[0].z
+    west, south, east, north = mercantile.bounds(tiles[0])
+    for tile in tiles[1:]:
+        bounds = mercantile.bounds(tile)
+        west, south = min(west, bounds.west), min(south, bounds.south)
+        east, north = max(east, bounds.east), max(north, bounds.north)
+
+    style = vector.build_style(
+        vector.source_declaration("./{z}/{x}/{y}.mvt", flavour="xyz", zoom=zoom, bounds=(west, south, east, north)),
+        zoom=zoom,
+        bounds=(west, south, east, north),
+        greenshades=greenshades,
+        greentone=greentone,
+    )
+    if include_viewer:
+        vector.write_style_and_viewer(
+            out_dir, style, ((west + east) / 2, (south + north) / 2), zoom, "karttapullautin2tiles"
+        )
+    else:
+        (out_dir / "style.json").write_text(json.dumps(style, indent=2))
+
+
+@app.command
+def coverage(dir: Path, *, proj: str, pattern="*depr*.pgw", simplify: float = 10.0):
+    """
+    Write the dissolved footprint of a karttapullautin output directory to stdout as GeoJSON.
+
+    The union of the rendered tiles rather than their bounding box, so that an archive can say
+    precisely where it stops and where a neighbouring one takes over.
+
+    Parameters
+    ----------
+    dir
+        Input directory (karttapullautin output dir)
+    proj
+        EPSG string of the projection used
+    pattern
+        Search pattern for the pgw files
+    simplify
+        Simplification tolerance in the projection's units, applied before reprojecting
+    """
+    outline = vector.coverage(dir, proj=proj, pattern=pattern, simplify=simplify)
+    json.dump({"type": "Feature", "properties": {}, "geometry": shapely.geometry.mapping(outline)}, sys.stdout)
+    sys.stdout.write("\n")
+
+
+@app.command
+def pack_pmtiles(
+    tile_dir: Path,
+    archive: Path,
+    *,
+    name: str,
+    attribution: str = "",
+    coverage_geojson: Path | None = None,
+    tile_format: Annotated[Literal["mvt", "webp", "png"], cyclopts.Parameter(name="--format")] = "mvt",
+    style_url: str | None = None,
+):
+    """
+    Pack a z/x/y tile directory into a single PMTiles archive.
+
+    PMTiles is served as one file over HTTP range requests and is read natively by MapLibre GL JS
+    (via the `pmtiles` protocol plugin), by Mapbox GL JS v3.21 and newer, and by OpenLayers.
+
+    The archive carries its coverage twice: as the bounding box in the PMTiles header, which is what
+    a client sees before reading anything, and as a polygon under `coverage` in the metadata, which
+    is what tells one region's archive from the next one's.
+
+    Parameters
+    ----------
+    tile_dir
+        Directory of tiles in z/x/y layout, as written by `make-vector-tiles` or `make-tiles`
+    archive
+        Path of the .pmtiles file to write
+    name
+        Name of the archive, written into the metadata
+    attribution
+        Attribution string, written into the metadata
+    coverage_geojson
+        GeoJSON of the covered area, as written by `k2t coverage`. Without it the bounds are the
+        union of the tiles, which overstates the coverage at the edges.
+    tile_format
+        Format of the tiles in `tile_dir`
+    style_url
+        If given, write a `style.json` next to the archive that points at this URL. MapLibre needs
+        it prefixed with `pmtiles://`, Mapbox GL JS takes the plain https URL.
+    """
+    outline = None
+    if coverage_geojson is not None:
+        outline = shapely.geometry.shape(json.loads(coverage_geojson.read_text())["geometry"])
+
+    metadata = vector.pack_pmtiles(
+        tile_dir,
+        archive,
+        name=name,
+        attribution=attribution,
+        outline=outline,
+        tile_format=tile_format,
+    )
+    print(
+        f"{archive}: {archive.stat().st_size / 1e6:.1f} MB, "
+        f"zoom {metadata['minzoom']}-{metadata['maxzoom']}, "
+        f"bounds {', '.join(f'{value:.4f}' for value in metadata['bounds'])}",
+        file=sys.stderr,
+    )
+
+    if style_url is not None and tile_format == "mvt":
+        for flavour, filename in (("mapbox", "style.json"), ("maplibre", "style.maplibre.json")):
+            (archive.parent / filename).write_text(json.dumps(_style_for(style_url, flavour, metadata, name), indent=2))
+
+
+def _style_for(url: str, flavour: str, metadata: dict, name: str) -> dict:
+    """The style for one renderer, from an archive's metadata."""
+    bounds = tuple(metadata["bounds"])
+    zoom = metadata["minzoom"]
+    return vector.build_style(
+        vector.source_declaration(url, flavour=flavour, zoom=zoom, bounds=bounds),
+        zoom=zoom,
+        bounds=bounds,
+        name=name,
+    )
+
+
+@app.command
+def style(
+    archive_url: str,
+    *,
+    flavour: Annotated[Literal["maplibre", "mapbox", "xyz"], cyclopts.Parameter(name="--flavour")] = "maplibre",
+    name: str = "mapant",
+    zoom: int = 15,
+    bounds: tuple[float, float, float, float] = (-180.0, -85.0, 180.0, 85.0),
+    greenshades: int = 11,
+    greentone: int = 200,
+):
+    """
+    Write the style for a tile archive to stdout.
+
+    The style is the same for every renderer except for how the source is declared, which is what
+    `--flavour` picks: MapLibre GL JS dispatches a PMTiles archive on the `pmtiles://` scheme its
+    protocol plugin registers, Mapbox GL JS 3.21 and newer take the plain URL, and `xyz` is for an
+    archive unpacked behind a `z/x/y` endpoint, which both read the same way.
+
+    `pack-pmtiles --style-url` writes the first two next to the archive, so this command is for
+    regenerating a style without repacking.
+
+    Parameters
+    ----------
+    archive_url
+        URL of the .pmtiles archive, or the z/x/y template for `--flavour xyz`
+    flavour
+        Renderer the source declaration is written for
+    name
+        Name of the source and of the style
+    zoom
+        Zoom level the tiles were cut at
+    bounds
+        Coverage as `west south east north`, used for the layer's width scaling and the xyz source
+    greenshades
+        Number of green shades in the karttapullautin configuration, for the style's colour ramp
+    greentone
+        `lightgreentone` from the karttapullautin configuration
+    """
+    built = vector.build_style(
+        vector.source_declaration(archive_url, flavour=flavour, zoom=zoom, bounds=bounds),
+        zoom=zoom,
+        bounds=bounds,
+        greenshades=greenshades,
+        greentone=greentone,
+        name=name,
+    )
+    json.dump(built, sys.stdout, indent=2)
+    sys.stdout.write("\n")
 
 
 if __name__ == "__main__":
