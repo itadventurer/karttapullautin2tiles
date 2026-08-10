@@ -13,10 +13,12 @@ and this project adheres to [Semantic Versioning][].
 
 ### Features
 * New command `k2t make-vector-tiles`: Mapbox Vector Tiles plus a MapLibre `style.json`, cut from
-  karttapullautin's intermediate output (`savetempfiles=1`, `output_dxf=1`, `vege_bitmode=1`) rather
-  than from the rendered PNGs. Contours, formlines, cliffs and dotknolls come from its DXF files;
-  vegetation and undergrowth are polygonised from its classified bitmaps. Only one zoom level is cut,
-  since MapLibre overzooms above it.
+  karttapullautin's intermediate output (`savetempfiles=1`, `vege_bitmode=1`) rather than from the
+  rendered PNGs. Contours, formlines, cliffs and dotknolls are read straight out of its `.dxf.bin`
+  files; vegetation, water and boulders are polygonised from its classified bitmaps. Only one zoom
+  level is cut, since MapLibre overzooms above it.
+* `patches/0001-export-water-and-blocks-bitmaps.patch` adds the per-tile export of water and boulders
+  to karttapullautin, which upstream does not have.
 
 
 ## v0.2.0

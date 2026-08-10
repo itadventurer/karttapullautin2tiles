@@ -1,21 +1,24 @@
 """
 Vector tiles from karttapullautin's intermediate output.
 
-Reads the DXF files karttapullautin writes with ``savetempfiles=1`` / ``output_dxf=1`` (contours,
-formlines, cliffs, dotknolls) and the classified bitmaps it writes with ``vege_bitmode=1``
-(vegetation, undergrowth), and cuts them into Mapbox Vector Tiles plus a MapLibre style.
+Reads the ``.dxf.bin`` files karttapullautin writes with ``savetempfiles=1`` (contours, formlines,
+cliffs, dotknolls) and the classified bitmaps it writes with ``vege_bitmode=1`` (vegetation,
+water, boulders), and cuts them into Mapbox Vector Tiles plus a MapLibre style.
 
 They land in the same output directory as the PNGs, cropped to the same tile bbox and georeferenced
 by the same kind of ``.pgw`` sidecar, so :func:`karttapullautin2tiles.list_tiles` applies unchanged.
 
-Not covered, for lack of a per-tile export: water and black ground detail, boulders, the low/high
-vegetation overlays, and the contour elevation labels.
+Water, black ground detail and boulders need karttapullautin with the patch in ``patches/``.
+Undergrowth, the low/high vegetation overlays and the contour elevation labels are missing:
+``undergrowth_bit.png`` marks density with 38 m circles rather than the stripes that are drawn,
+and the rest has no per-tile export at all.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,9 +53,14 @@ VEGE_BACKGROUND = 0
 VEGE_YELLOW = 1
 VEGE_FIRST_GREEN = 2
 
+#: Classes in `water_bit.png`: 1 water, 2 black ground detail.
+WATER = 1
+WATER_BLACK = 2
+
 YELLOW_RGB = (255, 219, 166)
 BROWN_RGB = (166, 85, 43)
 PURPLE_RGB = (200, 0, 200)
+WATER_RGB = (29, 190, 255)
 BLACK_RGB = (0, 0, 0)
 
 
@@ -66,7 +74,7 @@ class Layer:
     name
         Layer name in the tile.
     source
-        Suffix of the karttapullautin file it is read from, e.g. ``_contours.dxf``.
+        Suffix of the karttapullautin file it is read from, e.g. ``_contours.dxf.bin``.
     dxf_layers
         DXF layer names that belong to it.
     kind
@@ -101,41 +109,144 @@ def _brush(curvew: float) -> float:
     return _render_px(2 * curvew + 1)
 
 
-#: In the order ``render.rs`` composites them, bottom first.
+#: In the order ``render.rs`` composites them, bottom first: ``draw_curves`` runs before the
+#: point symbols, water and cliffs, so the curves sit underneath all of them.
 LAYERS: tuple[Layer, ...] = (
     Layer("vegetation", "_vege_bit.png", kind="area"),
-    Layer("undergrowth", "_undergrowth_bit.png", kind="area"),
-    Layer(
-        "dotknolls",
-        "_dotknolls.dxf",
-        dxf_layers=("dotknoll", "udepression", "uglydotknoll", "uglyudepression"),
-        kind="point",
-        width=_render_px(7.0),
-    ),
-    Layer("cliffs2", "_c2g.dxf", dxf_layers=("cliff2",), color=BLACK_RGB, width=_render_px(6.0)),
-    Layer("cliffs3", "_c3g.dxf", dxf_layers=("cliff3", "cliff4"), color=BLACK_RGB, width=_render_px(6.0)),
     Layer(
         "formlines",
-        "_formlines.dxf",
+        "_formlines.dxf.bin",
         dxf_layers=("formline", "formline_depression"),
         width=_brush(1.5),
         dash=(60.0, 12.0),
     ),
-    Layer("contours", "_contours.dxf", dxf_layers=("contour",), width=_brush(2.0)),
-    Layer(
-        "contours_index",
-        "_contours.dxf",
-        dxf_layers=("contour_index",),
-        width=_brush(3.5),
-    ),
+    Layer("contours", "_contours.dxf.bin", dxf_layers=("contour",), width=_brush(2.0)),
+    Layer("contours_index", "_contours.dxf.bin", dxf_layers=("contour_index",), width=_brush(3.5)),
     Layer(
         "depressions",
-        "_contours.dxf",
+        "_contours.dxf.bin",
         dxf_layers=("depression", "depression_index"),
         color=PURPLE_RGB,
         width=_brush(2.0),
     ),
+    Layer(
+        "dotknolls",
+        "_dotknolls.dxf.bin",
+        dxf_layers=("dotknoll", "udepression", "uglydotknoll", "uglyudepression"),
+        kind="point",
+        width=_render_px(7.0),
+    ),
+    Layer("blocks", "_blocks_bit.png", kind="area", color=BLACK_RGB),
+    Layer("water", "_water_bit.png", kind="area"),
+    Layer("cliffs2", "_c2g.dxf.bin", dxf_layers=("cliff2",), color=BLACK_RGB, width=_render_px(6.0)),
+    Layer("cliffs3", "_c3g.dxf.bin", dxf_layers=("cliff3", "cliff4"), color=BLACK_RGB, width=_render_px(6.0)),
 )
+
+
+#: ``Classification`` in ``geometry.rs``, in declaration order -- which is what bincode stores.
+CLASSIFICATIONS: tuple[str, ...] = (
+    "cont",
+    "contour",
+    "contour_index",
+    "contour_intermed",
+    "contour_index_intermed",
+    "depression",
+    "depression_index",
+    "depression_intermed",
+    "depression_index_intermed",
+    "formline",
+    "formline_depression",
+    "dotknoll",
+    "udepression",
+    "uglydotknoll",
+    "uglyudepression",
+    "1010",
+    "cliff2",
+    "cliff3",
+    "cliff4",
+)
+
+
+class _Bincode:
+    """
+    Reader for bincode 2's standard configuration: little endian, variable-length integers.
+
+    Integers below 251 are one byte; 251, 252, 253 and 254 introduce a 2, 4, 8 or 16 byte value.
+    Floats are fixed width, collection lengths and enum discriminants are integers.
+    """
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0
+
+    def _take(self, count: int) -> bytes:
+        chunk = self.data[self.pos : self.pos + count]
+        if len(chunk) != count:
+            raise ValueError("truncated dxf.bin")
+        self.pos += count
+        return chunk
+
+    def integer(self) -> int:
+        marker = self._take(1)[0]
+        if marker < 251:
+            return marker
+        width = {251: 2, 252: 4, 253: 8, 254: 16}[marker]
+        return int.from_bytes(self._take(width), "little")
+
+    def float(self) -> float:
+        return struct.unpack("<d", self._take(8))[0]
+
+    def string(self) -> str:
+        return self._take(self.integer()).decode("utf-8")
+
+    def sequence(self, read_item):
+        return [read_item() for _ in range(self.integer())]
+
+
+def read_dxf_bin(path: Path) -> Iterator[tuple[str, str, list[tuple[float, float]], float | None]]:
+    """
+    Read karttapullautin's ``.dxf.bin``, the bincode serialisation of its ``BinaryDxf``.
+
+    Yields the same tuples as :func:`parse_dxf` in the same order. Preferred over the DXF text,
+    which is six times larger and only written when ``output_dxf=1``.
+
+    Yields
+    ------
+    Tuples of (entity type, layer name, points, elevation).
+    """
+    reader = _Bincode(path.read_bytes())
+    version = reader.string()
+    if version != "1" and not version.startswith("2."):
+        raise ValueError(f"{path} has unsupported dxf.bin version {version!r}")
+    for _ in range(4):
+        reader.float()
+
+    def point2() -> tuple[float, float]:
+        return (reader.float(), reader.float())
+
+    def point3() -> tuple[float, float]:
+        x, y = reader.float(), reader.float()
+        reader.float()
+        return (x, y)
+
+    for _ in range(reader.integer()):
+        variant = reader.integer()
+        if variant == 0:
+            points = reader.sequence(point2)
+            classes = reader.sequence(reader.integer)
+            for point, index in zip(points, classes, strict=True):
+                yield "POINT", CLASSIFICATIONS[index], [point], None
+        elif variant in (1, 2):
+            vertex = point2 if variant == 1 else point3
+            lines = reader.sequence(lambda vertex=vertex: reader.sequence(vertex))
+            if variant == 1:
+                classes = [(index, None) for index in reader.sequence(reader.integer)]
+            else:
+                classes = reader.sequence(lambda: (reader.integer(), reader.float()))
+            for line, (index, elevation) in zip(lines, classes, strict=True):
+                yield "POLYLINE", CLASSIFICATIONS[index], line, elevation
+        else:
+            raise ValueError(f"{path} has unknown geometry variant {variant}")
 
 
 def parse_dxf(path: Path) -> Iterator[tuple[str, str, list[tuple[float, float]], float | None]]:
@@ -229,6 +340,19 @@ def classified_areas(png: Path, pgw: Path, simplify: float) -> Iterator[tuple[in
                 yield int(value), polygon
 
 
+def _source_for(in_dir: Path, stem: str, layer: Layer) -> Path | None:
+    """The layer's file for one tile: the ``.dxf.bin`` if it is there, else the DXF text."""
+    source = in_dir / f"{stem}{layer.source}"
+    if source.exists():
+        return source
+    text = source.with_suffix("")
+    return text if source.name.endswith(".bin") and text.exists() else None
+
+
+def _read_entities(source: Path) -> Iterator[tuple[str, str, list[tuple[float, float]], float | None]]:
+    return read_dxf_bin(source) if source.suffix == ".bin" else parse_dxf(source)
+
+
 def load_vector_dir(in_dir: Path, proj: str, pattern: str = "*depr*.pgw", simplify: float = 0.5) -> dict[str, list]:
     """
     Read every layer of every tile in a karttapullautin output directory, in web mercator.
@@ -242,8 +366,8 @@ def load_vector_dir(in_dir: Path, proj: str, pattern: str = "*depr*.pgw", simpli
     for pgw in sorted(in_dir.glob(pattern)):
         stem = pgw.name.split("_depr")[0].removesuffix(".pgw")
         for layer in LAYERS:
-            source = in_dir / f"{stem}{layer.source}"
-            if not source.exists():
+            source = _source_for(in_dir, stem, layer)
+            if source is None:
                 continue
             if layer.kind == "area":
                 sidecar = source.with_suffix(".pgw")
@@ -252,7 +376,7 @@ def load_vector_dir(in_dir: Path, proj: str, pattern: str = "*depr*.pgw", simpli
                 for value, polygon in classified_areas(source, sidecar, simplify):
                     collected[layer.name].append((shapely_transform(to_mercator, polygon), {"c": value}))
                 continue
-            for entity, dxf_layer, points, elevation in parse_dxf(source):
+            for entity, dxf_layer, points, elevation in _read_entities(source):
                 if dxf_layer not in layer.dxf_layers:
                     continue
                 if entity == "POINT":
@@ -396,47 +520,68 @@ def build_style(
 
     layers: list[dict] = [
         {"id": "paper", "type": "background", "paint": {"background-color": "#ffffff"}},
-        {
-            "id": "vegetation",
-            "type": "fill",
-            "source": name,
-            "source-layer": "vegetation",
-            "paint": {"fill-color": vegetation_colors, "fill-antialias": False},
-        },
-        {
-            "id": "undergrowth",
-            "type": "fill",
-            "source": name,
-            "source-layer": "undergrowth",
-            "paint": {"fill-color": "#407900", "fill-opacity": 0.55},
-        },
-        {
-            "id": "dotknolls",
-            "type": "circle",
-            "source": name,
-            "source-layer": "dotknolls",
-            "paint": {"circle-color": _rgb(BROWN_RGB), "circle-radius": width},
-        },
     ]
 
     for layer in LAYERS:
-        if layer.kind != "line":
-            continue
-        paint = {"line-color": _rgb(layer.color), "line-width": width}
-        if layer.dash is not None:
-            # MapLibre states dashes in multiples of the line width.
-            unit = layer.width / METRES_PER_RENDER_PIXEL
-            paint["line-dasharray"] = [round(part / unit, 2) for part in layer.dash]
-        layers.append(
-            {
-                "id": layer.name,
-                "type": "line",
-                "source": name,
-                "source-layer": layer.name,
-                "layout": {"line-cap": "round", "line-join": "round"},
-                "paint": paint,
-            }
-        )
+        if layer.name == "vegetation":
+            layers.append(
+                {
+                    "id": layer.name,
+                    "type": "fill",
+                    "source": name,
+                    "source-layer": layer.name,
+                    "paint": {"fill-color": vegetation_colors, "fill-antialias": False},
+                }
+            )
+        elif layer.name == "water":
+            layers.append(
+                {
+                    "id": layer.name,
+                    "type": "fill",
+                    "source": name,
+                    "source-layer": layer.name,
+                    "paint": {
+                        "fill-color": ["match", ["get", "c"], WATER, _rgb(WATER_RGB), _rgb(BLACK_RGB)],
+                        "fill-antialias": False,
+                    },
+                }
+            )
+        elif layer.kind == "area":
+            layers.append(
+                {
+                    "id": layer.name,
+                    "type": "fill",
+                    "source": name,
+                    "source-layer": layer.name,
+                    "paint": {"fill-color": _rgb(layer.color), "fill-antialias": False},
+                }
+            )
+        elif layer.kind == "point":
+            layers.append(
+                {
+                    "id": layer.name,
+                    "type": "circle",
+                    "source": name,
+                    "source-layer": layer.name,
+                    "paint": {"circle-color": _rgb(layer.color), "circle-radius": width},
+                }
+            )
+        else:
+            paint = {"line-color": _rgb(layer.color), "line-width": width}
+            if layer.dash is not None:
+                # MapLibre states dashes in multiples of the line width.
+                unit = layer.width / METRES_PER_RENDER_PIXEL
+                paint["line-dasharray"] = [round(part / unit, 2) for part in layer.dash]
+            layers.append(
+                {
+                    "id": layer.name,
+                    "type": "line",
+                    "source": name,
+                    "source-layer": layer.name,
+                    "layout": {"line-cap": "round", "line-join": "round"},
+                    "paint": paint,
+                }
+            )
 
     return {
         "version": 8,

@@ -166,22 +166,26 @@ produced them from, so the geometry is the same geometry the raster map was draw
 
 | map element | source |
 | --- | --- |
-| contours, index contours, depressions | `*_contours.dxf` |
-| formlines | `*_formlines.dxf` |
-| cliffs | `*_c2g.dxf`, `*_c3g.dxf` |
-| dotknolls, u-depressions | `*_dotknolls.dxf` |
-| vegetation, undergrowth | `*_vege_bit.png`, `*_undergrowth_bit.png`, polygonised per class |
+| contours, index contours, depressions | `*_contours.dxf.bin` |
+| formlines | `*_formlines.dxf.bin` |
+| cliffs | `*_c2g.dxf.bin`, `*_c3g.dxf.bin` |
+| dotknolls, u-depressions | `*_dotknolls.dxf.bin` |
+| vegetation | `*_vege_bit.png`, polygonised per class |
+| water, black ground detail, boulders | `*_water_bit.png`, `*_blocks_bit.png` (needs the patch below) |
 
-Those files need three settings in `pullauta.ini`:
+The `.dxf.bin` files are read directly -- they are bincode, not DXF, and about six times smaller than
+the `.dxf` karttapullautin writes alongside them. The DXF text is used only when no `.dxf.bin` is
+there, so `output_dxf=1` is not needed.
+
+Two settings in `pullauta.ini` are:
 
 ```ini
 savetempfiles=1
-output_dxf=1
 vege_bitmode=1
 ```
 
-They are written into the same output directory as the PNGs, cropped to the same tile bbox and with
-the same kind of `.pgw` sidecar, so `list-tiles` is unchanged:
+The files are written into the same output directory as the PNGs, cropped to the same tile bbox and
+with the same kind of `.pgw` sidecar, so `list-tiles` is unchanged:
 
 ```bash
 k2t list-tiles --proj EPSG:25832 --zoom 15 karttapullautin/out \
@@ -193,9 +197,40 @@ the map's own detail is resolved rather than a range. Line widths travel in the 
 attribute in ground metres and are scaled by the style, so they stay constant on the ground at every
 zoom, and colours can be changed without re-cutting.
 
-Water, black ground detail, boulders and the contour elevation labels are missing: karttapullautin
-has no per-tile export for those.
+### How close it is
 
+Left the raster path, right the vector path, same view and same karttapullautin run.
+
+At zoom 16, the level the tiles were cut at:
+
+![Raster and vector at zoom 16](img/vergleich-z16.png)
+
+At zoom 18, three levels of overzoom above the cut:
+
+![Raster and vector at zoom 18](img/vergleich-z18.png)
+
+Water and boulders, from a tile rendered with `waterelevation` and `detectbuildings=1`:
+
+![Water and boulders](img/vergleich-wasser.png)
+
+### Water and boulders
+
+Upstream karttapullautin has no per-tile export for `blueblack.png` and `blocks.png`.
+`patches/0001-export-water-and-blocks-bitmaps.patch` adds one, in the shape of the `vege_bitmode`
+exports next to it: two classified bitmaps with their `.pgw`, cropped to the tile.
+
+```bash
+git -C karttapullautin apply /path/to/patches/0001-export-water-and-blocks-bitmaps.patch
+cargo build --release
+```
+
+Without the patch both layers are simply absent from the tiles.
+
+### Not covered
+
+Undergrowth, the low/high vegetation overlays and the contour elevation labels. `undergrowth_bit.png`
+marks density with 38 m circles rather than the stripes that get drawn, so it is not the geometry of
+the rendered map; the rest is composited straight into the bitmap with no intermediate to read.
 
 ## Installation
 

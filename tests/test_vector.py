@@ -1,3 +1,5 @@
+import struct
+
 import numpy as np
 import pytest
 from mercantile import Tile
@@ -131,7 +133,6 @@ def test_load_vector_dir_reprojects_to_web_mercator(karttapullautin_dir):
     assert 6_000_000 < geometry.coords[0][1] < 6_100_000
 
     assert len(collected["vegetation"]) == 2
-    assert collected["undergrowth"] == []
 
 
 def test_make_vector_tiles_writes_only_covered_tiles(karttapullautin_dir, tmp_path):
@@ -151,5 +152,48 @@ def test_build_style_keeps_layer_order():
     style = vector.build_style("http://example.org/{z}/{x}/{y}.mvt", zoom=15, bounds=(10.2, 47.5, 10.3, 47.6))
     ids = [layer["id"] for layer in style["layers"]]
     assert ids[0] == "paper"
-    assert ids.index("vegetation") < ids.index("cliffs3") < ids.index("contours")
+    # draw_curves runs before the point symbols, water and cliffs.
+    assert ids.index("vegetation") < ids.index("contours") < ids.index("water") < ids.index("cliffs3")
     assert style["sources"]["mapant"]["minzoom"] == 15
+
+
+def _varint(value: int) -> bytes:
+    if value < 251:
+        return bytes([value])
+    if value < 2**16:
+        return b"\xfb" + value.to_bytes(2, "little")
+    return b"\xfc" + value.to_bytes(4, "little")
+
+
+def _bincode_dxf() -> bytes:
+    """One `Polylines3` and one `Points` geometry, as karttapullautin's bincode writes them."""
+    out = _varint(1) + b"1"
+    out += b"".join(struct.pack("<d", v) for v in (0.0, 1.0, 0.0, 1.0))
+    out += _varint(2)
+
+    out += _varint(2) + _varint(1) + _varint(2)
+    for x, y, z in [(1.0, 2.0, 710.0), (3.0, 4.0, 710.0)]:
+        out += struct.pack("<ddd", x, y, z)
+    out += _varint(1) + _varint(vector.CLASSIFICATIONS.index("contour_index")) + struct.pack("<d", 710.0)
+
+    out += _varint(0) + _varint(1) + struct.pack("<dd", 5.0, 6.0)
+    out += _varint(1) + _varint(vector.CLASSIFICATIONS.index("dotknoll"))
+    return out
+
+
+def test_read_dxf_bin_decodes_bincode(tmp_path):
+    path = tmp_path / "593_5269_contours.dxf.bin"
+    path.write_bytes(_bincode_dxf())
+
+    assert list(vector.read_dxf_bin(path)) == [
+        ("POLYLINE", "contour_index", [(1.0, 2.0), (3.0, 4.0)], 710.0),
+        ("POINT", "dotknoll", [(5.0, 6.0)], None),
+    ]
+
+
+def test_read_dxf_bin_rejects_a_future_version(tmp_path):
+    path = tmp_path / "x.dxf.bin"
+    path.write_bytes(_varint(1) + b"9" + _bincode_dxf()[2:])
+
+    with pytest.raises(ValueError, match="unsupported dxf.bin version"):
+        list(vector.read_dxf_bin(path))
